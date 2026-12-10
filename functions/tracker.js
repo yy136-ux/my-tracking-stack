@@ -1,302 +1,242 @@
-export async function onRequestOptions() {
-  return new Response(null, {
-    status: 204,
-    headers: {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
-    },
+// functions/tracker.js
+// Cloudflare Pages Functions —— POST /tracker
+// 多像素 Meta CAPI 转发（最多 4 个像素）+ 可选 GA4
+//
+// 变量清单：
+//   META_PIXEL_ID      / META_ACCESS_TOKEN        → 槽位 P1
+//   META_PIXEL_ID_2    / META_ACCESS_TOKEN_2      → 槽位 P2
+//   META_PIXEL_ID_3    / META_ACCESS_TOKEN_3      → 槽位 P3
+//   META_PIXEL_ID_4    / META_ACCESS_TOKEN_4      → 槽位 P4（本次新增）
+//   GA4_MEASUREMENT_ID / GA4_API_SECRET           → 可选，不填就跳过
+//   META_TEST_EVENT_CODE                          → 生产环境不要填
+
+const DEFAULT_GRAPH_VERSION = 'v23.0';
+const FORCED_SOURCE_URL = 'https://conxinch.com';
+
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Max-Age': '86400',
+};
+
+function reply(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS },
   });
+}
+
+function hex(buf) {
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function sha256(value) {
+  if (value === undefined || value === null) return undefined;
+  const s = String(value).trim().toLowerCase();
+  if (!s) return undefined;
+  return hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)));
+}
+
+function normPhone(value) {
+  if (!value) return undefined;
+  let s = String(value).replace(/[^\d]/g, '');
+  if (!s) return undefined;
+  if (s.startsWith('00')) s = s.slice(2);
+  return s;
+}
+
+function pick(...vals) {
+  for (const v of vals) {
+    if (v !== undefined && v !== null && String(v).trim() !== '') return v;
+  }
+  return undefined;
+}
+
+// 收集当前实际生效的像素（只有 ID 和 Token 都填了才算）
+function collectTargets(env) {
+  const slots = [
+    ['P1', env.META_PIXEL_ID, env.META_ACCESS_TOKEN],
+    ['P2', env.META_PIXEL_ID_2, env.META_ACCESS_TOKEN_2],
+    ['P3', env.META_PIXEL_ID_3, env.META_ACCESS_TOKEN_3],
+    ['P4', env.META_PIXEL_ID_4, env.META_ACCESS_TOKEN_4],
+  ];
+  return slots
+    .filter(([, id, token]) => id && token)
+    .map(([slot, id, token]) => ({
+      slot,
+      id: String(id).trim(),
+      token: String(token).trim(),
+    }));
+}
+
+// GET /tracker —— 查看当前配置了哪几个像素
+export async function onRequestGet(context) {
+  const targets = collectTargets(context.env);
+  return reply({
+    ok: true,
+    count: targets.length,
+    pixels: targets.map((t) => ({ slot: t.slot, pixel_id: t.id })),
+    note: 'slot 对应变量名：P1=META_PIXEL_ID，P2=_2，P3=_3，P4=_4。只列出 ID 和 Token 都填了的槽位。',
+  });
+}
+
+// CORS 预检
+export async function onRequestOptions() {
+  return new Response(null, { status: 204, headers: CORS });
 }
 
 export async function onRequestPost(context) {
   const { request, env } = context;
 
-  const corsHeaders = {
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
-  };
-
+  let body;
   try {
-    const body = await request.json();
-    const clientIp =
-      request.headers.get('cf-connecting-ip') ||
-      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || '';
-    const userAgent = request.headers.get('user-agent') || '';
-    const cookies = parseCookies(request.headers.get('Cookie') || '');
-    const userData = body.user_data || {};
+    body = await request.json();
+  } catch (e) {
+    return reply({ ok: false, error: 'invalid_json' }, 400);
+  }
 
-    const fbp = validateFbCookie(userData.fbp) || validateFbCookie(cookies['_fbp']) || '';
-    const fbc = validateFbCookie(userData.fbc) || validateFbCookie(cookies['_fbc']) || '';
-    const externalId = userData.external_id || '';
+  const eventName = pick(body.event_name, body.event);
+  if (!eventName) return reply({ ok: false, error: 'missing_event_name' }, 400);
 
-    async function sha256(value) {
-      if (!value) return '';
-      const normalized = value.toLowerCase().trim();
-      const encoded = new TextEncoder().encode(normalized);
-      const buffer = await crypto.subtle.digest('SHA-256', encoded);
-      return Array.from(new Uint8Array(buffer))
-        .map(b => b.toString(16).padStart(2, '0'))
-        .join('');
-    }
+  // ---- user_data ----
+  const ud = body.user_data || {};
+  const userData = {};
 
-    function normalizePhone(ph, countryCode) {
-      if (!ph) return '';
-      const cc = String(countryCode || '1');
-      const digits = ph.replace(/\D/g, '').replace(/^0+/, '');
-      if (!digits) return '';
-      if (digits.length >= 8 && digits.length <= 11) {
-        return cc + digits;
-      }
-      return digits;
-    }
+  const em = await sha256(pick(ud.email, ud.em));
+  if (em) userData.em = em;
 
-    function normalizeName(name) {
-      if (!name) return '';
-      return name.trim().toLowerCase();
-    }
+  const ph = normPhone(pick(ud.phone, ud.ph));
+  if (ph) userData.ph = await sha256(ph);
 
-    const hashedEm = await sha256(userData.em);
-    const hashedFn = await sha256(normalizeName(userData.fn));
-    const hashedLn = await sha256(normalizeName(userData.ln));
-    const hashedPh = await sha256(normalizePhone(userData.ph, env.DEFAULT_COUNTRY_CODE));
-    const hashedExternalId = await sha256(externalId);
+  const fn = await sha256(pick(ud.first_name, ud.fn));
+  if (fn) userData.fn = fn;
 
-    // 同时发送到三个像素和 GA4
-    const results = await Promise.allSettled([
-      sendToMeta({ body, clientIp, userAgent, fbp, fbc, hashedEm, hashedFn, hashedLn, hashedPh, hashedExternalId, env }),
-      sendToMeta2({ body, clientIp, userAgent, fbp, fbc, hashedEm, hashedFn, hashedLn, hashedPh, hashedExternalId, env }),
-      sendToMeta3({ body, clientIp, userAgent, fbp, fbc, hashedEm, hashedFn, hashedLn, hashedPh, hashedExternalId, env }),
-      sendToGA4({ body, hashedEm, env }),
-    ]);
+  const ln = await sha256(pick(ud.last_name, ud.ln));
+  if (ln) userData.ln = ln;
 
-    let metaStatusCode = 0, metaResponseOk = 0, metaResponseBody = '';
-    if (results[0]?.status === 'fulfilled' && results[0].value) {
-      const v = results[0].value;
-      if (v.skipped) {
-        metaResponseBody = `skipped: ${v.skipped}`;
-      } else if (v.response) {
-        metaStatusCode = v.response.status;
-        metaResponseOk = v.response.ok ? 1 : 0;
-        try { metaResponseBody = await v.response.text(); } catch (e) { metaResponseBody = `Read error: ${e.message}`; }
-      }
-    } else if (results[0]?.status === 'rejected') {
-      metaResponseBody = `Fetch error: ${results[0].reason?.message || 'unknown'}`;
-    }
+  const ct = await sha256(pick(ud.city, ud.ct));
+  if (ct) userData.ct = ct;
 
-    const rawEmail = userData.em || '';
+  const st = await sha256(pick(ud.state, ud.st));
+  if (st) userData.st = st;
 
-    context.waitUntil(
-      (async () => {
-        try {
-          if (env.DB && body.event_name && body.event_name.toLowerCase() !== 'pageview' && body.event_name.toLowerCase() !== 'page_view') {
-            await env.DB.prepare(`
-              INSERT INTO event_log (
-                session_id, event_name, event_id, timestamp,
-                is_bot, bot_reason,
-                sent_to_meta, meta_status_code, meta_response_ok, meta_response_body,
-                has_email, has_phone, has_name,
-                raw_email
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `).bind(
-              cookies['_krob_sid'] || '', body.event_name, body.event_id, body.event_time,
-              0, '',
-              1, metaStatusCode, metaResponseOk, metaResponseBody,
-              hashedEm ? 1 : 0, hashedPh ? 1 : 0, (hashedFn || hashedLn) ? 1 : 0,
-              rawEmail
-            ).run();
+  let zp = pick(ud.zip, ud.zp, ud.postal_code);
+  if (zp) {
+    zp = String(zp).trim();
+    if (/^\d{5,}/.test(zp)) zp = zp.slice(0, 5); // 美国邮编取前 5 位
+    userData.zp = await sha256(zp);
+  }
+
+  const country = await sha256(pick(ud.country, ud.country_code));
+  if (country) userData.country = country;
+
+  const externalId = await sha256(pick(ud.external_id, ud.externalId, body.external_id));
+  if (externalId) userData.external_id = externalId;
+
+  const fbp = pick(ud.fbp, body.fbp);
+  if (fbp) userData.fbp = fbp;
+
+  const fbc = pick(ud.fbc, body.fbc);
+  if (fbc) userData.fbc = fbc;
+
+  userData.client_ip_address = request.headers.get('CF-Connecting-IP') || undefined;
+  userData.client_user_agent = request.headers.get('User-Agent') || undefined;
+
+  // ---- 事件主体 ----
+  const eventPayload = {
+    event_name: String(eventName),
+    event_time: Math.floor(Date.now() / 1000),
+    event_id:
+      pick(body.event_id) ||
+      `${eventName}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
+    event_source_url: FORCED_SOURCE_URL,
+    action_source: body.action_source || 'website',
+    user_data: userData,
+    custom_data: body.custom_data || {},
+  };
+
+  // ---- 多像素分发 ----
+  const targets = collectTargets(env);
+  if (targets.length === 0) {
+    return reply({ ok: false, error: 'no_pixel_configured' }, 200);
+  }
+
+  const graphVersion = pick(env.GRAPH_VERSION) || DEFAULT_GRAPH_VERSION;
+
+  const results = await Promise.all(
+    targets.map(async (t) => {
+      const payload = { data: [eventPayload], access_token: t.token };
+      if (env.META_TEST_EVENT_CODE) payload.test_event_code = env.META_TEST_EVENT_CODE;
+
+      try {
+        const res = await fetch(
+          `https://graph.facebook.com/${graphVersion}/${t.id}/events`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
           }
+        );
+        const text = await res.text();
+        let parsed;
+        try {
+          parsed = JSON.parse(text);
         } catch (e) {
-          console.error('D1 log error:', e.message);
+          parsed = { raw: text.slice(0, 200) };
         }
-      })()
-    );
+        return { slot: t.slot, pixel_id: t.id, status: res.status, ok: res.ok, meta: parsed };
+      } catch (err) {
+        return { slot: t.slot, pixel_id: t.id, status: 0, ok: false, error: String(err) };
+      }
+    })
+  );
 
-    return new Response(JSON.stringify({ ok: true }), {
-      status: 200,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-    });
-
-  } catch (err) {
-    return new Response(JSON.stringify({ error: err.message }), {
-      status: 500,
-      headers: { 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json' },
-    });
+  // ---- GA4（可选）----
+  let ga4 = null;
+  if (env.GA4_MEASUREMENT_ID && env.GA4_API_SECRET) {
+    const GA4_MAP = {
+      PageView: 'page_view',
+      ViewContent: 'view_item',
+      AddToCart: 'add_to_cart',
+      InitiateCheckout: 'begin_checkout',
+      Purchase: 'purchase',
+    };
+    const gaClientId =
+      pick(body.client_id, ud.external_id, userData.fbp) ||
+      `${Date.now()}.${Math.floor(Math.random() * 1e9)}`;
+    try {
+      const res = await fetch(
+        `https://www.google-analytics.com/mp/collect?measurement_id=${env.GA4_MEASUREMENT_ID}&api_secret=${env.GA4_API_SECRET}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            client_id: gaClientId,
+            events: [
+              {
+                name: GA4_MAP[eventName] || String(eventName).toLowerCase(),
+                params: eventPayload.custom_data,
+              },
+            ],
+          }),
+        }
+      );
+      ga4 = { status: res.status, ok: res.ok };
+    } catch (err) {
+      ga4 = { status: 0, ok: false, error: String(err) };
+    }
   }
-}
 
-async function sendToMeta({ body, clientIp, userAgent, fbp, fbc, hashedEm, hashedFn, hashedLn, hashedPh, hashedExternalId, env }) {
-  if (!env.META_PIXEL_ID || !env.META_ACCESS_TOKEN) {
-    return { skipped: 'missing meta env', payload: null, response: null };
-  }
+  const okCount = results.filter((r) => r.ok).length;
 
-  const metaUserData = {
-    client_ip_address: clientIp,
-    client_user_agent: userAgent,
-  };
-
-  if (hashedEm) metaUserData.em = [hashedEm];
-  if (hashedFn) metaUserData.fn = [hashedFn];
-  if (hashedLn) metaUserData.ln = [hashedLn];
-  if (hashedPh) metaUserData.ph = [hashedPh];
-  if (hashedExternalId) metaUserData.external_id = [hashedExternalId];
-  if (fbp) metaUserData.fbp = fbp;
-  if (fbc) metaUserData.fbc = fbc;
-
-  const payload = {
-    data: [{
-      event_name: body.event_name,
-      event_time: body.event_time,
-      event_id: body.event_id,
-      event_source_url: 'https://conxinch.com',
-      action_source: 'website',
-      custom_data: body.custom_data || {},
-      user_data: metaUserData,
-    }],
-  };
-
-  const payloadJson = JSON.stringify(payload);
-  const response = await fetch(`https://graph.facebook.com/v25.0/${env.META_PIXEL_ID}/events?access_token=${env.META_ACCESS_TOKEN}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: payloadJson,
+  return reply({
+    ok: okCount > 0,
+    received: okCount,
+    total: results.length,
+    event_name: eventPayload.event_name,
+    event_id: eventPayload.event_id,
+    pixels: results,
+    ga4,
   });
-  return { payload: payloadJson, response };
-}
-
-async function sendToMeta2({ body, clientIp, userAgent, fbp, fbc, hashedEm, hashedFn, hashedLn, hashedPh, hashedExternalId, env }) {
-  if (!env.META_PIXEL_ID_2 || !env.META_ACCESS_TOKEN_2) {
-    return { skipped: 'missing meta2 env', payload: null, response: null };
-  }
-
-  const metaUserData = {
-    client_ip_address: clientIp,
-    client_user_agent: userAgent,
-  };
-
-  if (hashedEm) metaUserData.em = [hashedEm];
-  if (hashedFn) metaUserData.fn = [hashedFn];
-  if (hashedLn) metaUserData.ln = [hashedLn];
-  if (hashedPh) metaUserData.ph = [hashedPh];
-  if (hashedExternalId) metaUserData.external_id = [hashedExternalId];
-  if (fbp) metaUserData.fbp = fbp;
-  if (fbc) metaUserData.fbc = fbc;
-
-  const payload = {
-    data: [{
-      event_name: body.event_name,
-      event_time: body.event_time,
-      event_id: body.event_id,
-      event_source_url: 'https://conxinch.com',
-      action_source: 'website',
-      custom_data: body.custom_data || {},
-      user_data: metaUserData,
-    }],
-  };
-
-  const payloadJson = JSON.stringify(payload);
-  const response = await fetch(`https://graph.facebook.com/v25.0/${env.META_PIXEL_ID_2}/events?access_token=${env.META_ACCESS_TOKEN_2}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: payloadJson,
-  });
-  return { payload: payloadJson, response };
-}
-
-async function sendToMeta3({ body, clientIp, userAgent, fbp, fbc, hashedEm, hashedFn, hashedLn, hashedPh, hashedExternalId, env }) {
-  if (!env.META_PIXEL_ID_3 || !env.META_ACCESS_TOKEN_3) {
-    return { skipped: 'missing meta3 env', payload: null, response: null };
-  }
-
-  const metaUserData = {
-    client_ip_address: clientIp,
-    client_user_agent: userAgent,
-  };
-
-  if (hashedEm) metaUserData.em = [hashedEm];
-  if (hashedFn) metaUserData.fn = [hashedFn];
-  if (hashedLn) metaUserData.ln = [hashedLn];
-  if (hashedPh) metaUserData.ph = [hashedPh];
-  if (hashedExternalId) metaUserData.external_id = [hashedExternalId];
-  if (fbp) metaUserData.fbp = fbp;
-  if (fbc) metaUserData.fbc = fbc;
-
-  const payload = {
-    data: [{
-      event_name: body.event_name,
-      event_time: body.event_time,
-      event_id: body.event_id,
-      event_source_url: 'https://conxinch.com',
-      action_source: 'website',
-      custom_data: body.custom_data || {},
-      user_data: metaUserData,
-    }],
-  };
-
-  const payloadJson = JSON.stringify(payload);
-  const response = await fetch(`https://graph.facebook.com/v25.0/${env.META_PIXEL_ID_3}/events?access_token=${env.META_ACCESS_TOKEN_3}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: payloadJson,
-  });
-  return { payload: payloadJson, response };
-}
-
-async function sendToGA4({ body, hashedEm, env }) {
-  if (!env.GA4_MEASUREMENT_ID || !env.GA4_API_SECRET) {
-    return { skipped: 'missing ga4 env', payload: null, response: null };
-  }
-
-  const eventName = (body.event_name || '').toLowerCase();
-  if (eventName === 'pageview' || eventName === 'page_view') {
-    return { skipped: 'pageview', payload: null, response: null };
-  }
-
-  const ga4EventName = eventName === 'lead' ? 'generate_lead'
-    : eventName === 'purchase' ? 'purchase'
-    : eventName === 'initiatecheckout' ? 'begin_checkout'
-    : eventName;
-
-  const payload = {
-    client_id: `${Date.now()}.${Math.floor(Math.random() * 1000000000)}`,
-    events: [{
-      name: ga4EventName,
-      params: {
-        page_location: body.event_source_url || '',
-      },
-    }],
-  };
-
-  if (hashedEm) {
-    payload.user_properties = { email: { value: hashedEm } };
-  }
-
-  const payloadJson = JSON.stringify(payload);
-  const response = await fetch(`https://www.google-analytics.com/mp/collect?measurement_id=${env.GA4_MEASUREMENT_ID}&api_secret=${env.GA4_API_SECRET}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: payloadJson,
-  });
-  return { payload: payloadJson, response };
-}
-
-function validateFbCookie(value) {
-  if (!value) return '';
-  const parts = value.split('.');
-  if (parts.length < 4 || parts.length > 5) return '';
-  if (parts[0] !== 'fb') return '';
-  if (!/^\d+$/.test(parts[1])) return '';
-  if (!/^\d+$/.test(parts[2])) return '';
-  if (!parts[3]) return '';
-  return value;
-}
-
-function parseCookies(cookieHeader) {
-  const cookies = {};
-  cookieHeader.split(';').forEach(cookie => {
-    const [name, ...rest] = cookie.trim().split('=');
-    if (name) cookies[name.trim()] = rest.join('=');
-  });
-  return cookies;
 }
